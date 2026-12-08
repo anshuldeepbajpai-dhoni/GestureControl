@@ -28,15 +28,17 @@ import kotlin.math.sqrt
 class GestureService : Service(), SensorEventListener {
 
     companion object {
-        // ---- Shake (flashlight) ----
-        private const val SHAKE_MIN = 13f          // m/s^2, lower = more sensitive
-        private const val SHAKE_WINDOW_MS = 800L   // two shakes must happen within this
-        private const val SHAKE_GAP_MS = 150L
-        private const val SHAKE_COOLDOWN_MS = 1000L
+        // ---- Shake (flashlight): needs 3 hard back-and-forth shakes ----
+        private const val SHAKE_MIN = 16f            // m/s^2, higher = harder shake needed
+        private const val SHAKE_REQUIRED = 3         // number of back-and-forth jolts
+        private const val SHAKE_MIN_GAP_MS = 120L    // ignore ringing of the same jolt
+        private const val SHAKE_MAX_GAP_MS = 500L    // max time between jolts
+        private const val SHAKE_COOLDOWN_MS = 1500L
 
-        // ---- Back tap (music + screenshot) ----
-        private const val TAP_MIN = 5f             // lower = more sensitive
-        private const val QUIET_LIMIT = 2.5f       // phone must be still before a tap
+        // ---- Back tap: 1 tap = screenshot, 2 taps = play/pause ----
+        private const val TAP_MIN = 5f               // lower = more sensitive
+        private const val TAP_MAX = 12f              // harder than this is not a tap
+        private const val QUIET_LIMIT = 2.5f         // phone must be still before a tap
         private const val QUIET_MS = 120L
         private const val AFTER_SHAKE_BLOCK_MS = 700L
         private const val MULTI_TAP_WINDOW_MS = 450L
@@ -56,7 +58,8 @@ class GestureService : Service(), SensorEventListener {
     private var gravityReady = false
     private var lastTs = 0L
 
-    private var lastShakeTime = 0L
+    private var lastPeakTime = 0L
+    private var lastPeakSign = 0
     private var shakeCount = 0
     private var lastToggle = 0L
 
@@ -68,8 +71,8 @@ class GestureService : Service(), SensorEventListener {
         val taps = tapCount
         tapCount = 0
         when {
-            taps == 1 -> playPause()
-            taps >= 2 -> screenshot()
+            taps == 1 -> screenshot()
+            taps >= 2 -> playPause()
         }
     }
 
@@ -105,7 +108,7 @@ class GestureService : Service(), SensorEventListener {
         )
         val notification = NotificationCompat.Builder(this, channelId)
             .setContentTitle("Gesture Control is running")
-            .setContentText("Shake = light, tap = play/pause, double tap = screenshot")
+            .setContentText("Shake 3x = light, tap = screenshot, double tap = play/pause")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .setOngoing(true)
             .build()
@@ -139,24 +142,40 @@ class GestureService : Service(), SensorEventListener {
         val mag = sqrt(lx * lx + ly * ly + lz * lz)
         val now = SystemClock.elapsedRealtime()
 
+        if (mag > TAP_MAX) lastStrongMotion = now
+
         if (mag > SHAKE_MIN) {
-            lastStrongMotion = now
-            if (prefs.getBoolean("shake_light", true)) handleShake(now)
-        } else if (prefs.getBoolean("tap_actions", true)) {
+            if (prefs.getBoolean("shake_light", true)) {
+                // signed value on the axis that moved the most
+                val dominant = when {
+                    abs(lx) >= abs(ly) && abs(lx) >= abs(lz) -> lx
+                    abs(ly) >= abs(lz) -> ly
+                    else -> lz
+                }
+                handleShake(now, if (dominant > 0) 1 else -1)
+            }
+        } else if (mag <= TAP_MAX && prefs.getBoolean("tap_actions", true)) {
             handleTap(now, mag, abs(lz))
         }
 
         if (mag > QUIET_LIMIT) lastMotion = now
     }
 
-    private fun handleShake(now: Long) {
+    private fun handleShake(now: Long, sign: Int) {
         if (now - lastToggle < SHAKE_COOLDOWN_MS) return
-        if (now - lastShakeTime > SHAKE_WINDOW_MS) shakeCount = 0
-        if (now - lastShakeTime > SHAKE_GAP_MS) {
+        val gap = now - lastPeakTime
+        if (gap < SHAKE_MIN_GAP_MS) return                  // same jolt still ringing
+
+        // A real shake goes back and forth: direction must flip each time
+        if (gap <= SHAKE_MAX_GAP_MS && sign != lastPeakSign) {
             shakeCount++
-            lastShakeTime = now
+        } else {
+            shakeCount = 1
         }
-        if (shakeCount >= 2) {
+        lastPeakTime = now
+        lastPeakSign = sign
+
+        if (shakeCount >= SHAKE_REQUIRED) {
             shakeCount = 0
             lastToggle = now
             toggleTorch()
