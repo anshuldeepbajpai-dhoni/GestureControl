@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Gesture Control</string>
+    <string name="accessibility_description">Lets Gesture Control take a screenshot when you double tap the back of your phone.</string>
+</resources>
