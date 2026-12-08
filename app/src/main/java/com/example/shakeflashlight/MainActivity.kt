@@ -24,9 +24,9 @@ class MainActivity : AppCompatActivity() {
         fun pad(v: Int) = (v * resources.displayMetrics.density).toInt()
 
         val info = TextView(this).apply {
-            text = "Shake twice: flashlight\n" +
-                "Tap back once: play / pause music\n" +
-                "Tap back twice: screenshot"
+            text = "Shake hard 3 times: flashlight\n" +
+    "Tap back once: screenshot\n" +
+    "Tap back twice: play / pause music"
             textSize = 16f
             setPadding(0, 0, 0, pad(16))
         }
