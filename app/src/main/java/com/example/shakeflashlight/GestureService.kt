@@ -23,6 +23,7 @@ import android.view.KeyEvent
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import kotlin.math.abs
+import kotlin.math.min
 import kotlin.math.sqrt
 
 class GestureService : Service(), SensorEventListener {
@@ -36,12 +37,19 @@ class GestureService : Service(), SensorEventListener {
         private const val SHAKE_COOLDOWN_MS = 1500L
 
         // ---- Back tap: 1 tap = screenshot, 2 taps = play/pause ----
-        private const val TAP_MIN = 5f               // lower = more sensitive
-        private const val TAP_MAX = 12f              // harder than this is not a tap
-        private const val QUIET_LIMIT = 2.5f         // phone must be still before a tap
-        private const val QUIET_MS = 120L
+        // Sensitivity is set with the slider in the app (1-10), not here.
+        private const val SNAP_BASE_NS = 8_000_000L  // compare with the reading ~8 ms ago
+        private const val NOISE_CAP = 1.5f           // spikes don't inflate the noise estimate
+        private const val NOISE_TAU_S = 1.0f
+        private const val NOISE_MULTIPLIER = 6f      // tap must beat normal hand jitter x6
+        private const val Z_DOMINANCE = 0.6f         // tap on the back = mostly Z axis
+        private const val TAP_REFRACTORY_MS = 150L   // ignore ringing right after a tap
+        private const val MOTION_TAU_S = 0.2f
+        private const val MOTION_BLOCK = 2.5f        // ignore taps while walking / moving a lot
         private const val AFTER_SHAKE_BLOCK_MS = 700L
-        private const val MULTI_TAP_WINDOW_MS = 450L
+        private const val MULTI_TAP_WINDOW_MS = 400L // wait this long to see if more taps follow
+
+        private const val BUF = 64
     }
 
     private lateinit var sensorManager: SensorManager
@@ -54,17 +62,31 @@ class GestureService : Service(), SensorEventListener {
     private var torchOn = false
     private lateinit var torchCallback: CameraManager.TorchCallback
 
+    // Settings (cached, updated live when you change them in the app)
+    private var shakeEnabled = true
+    private var tapEnabled = true
+    private var tapThreshold = 2.2f
+    private val prefListener =
+        SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> loadPrefs() }
+
     private val gravity = FloatArray(3)
     private var gravityReady = false
     private var lastTs = 0L
 
+    // Shake state
     private var lastPeakTime = 0L
     private var lastPeakSign = 0
     private var shakeCount = 0
     private var lastToggle = 0L
 
-    private var lastMotion = 0L
-    private var lastStrongMotion = 0L
+    // Tap state
+    private val bufT = LongArray(BUF)
+    private val bufV = FloatArray(BUF * 3)
+    private var head = 0
+    private var count = 0
+    private var noiseFloor = 0.3f
+    private var avgMotion = 0f
+    private var lastTapTime = 0L
     private var tapCount = 0
 
     private val tapRunnable = Runnable {
@@ -76,9 +98,19 @@ class GestureService : Service(), SensorEventListener {
         }
     }
 
+    private fun loadPrefs() {
+        shakeEnabled = prefs.getBoolean("shake_light", true)
+        tapEnabled = prefs.getBoolean("tap_actions", true)
+        val s = prefs.getInt("tap_sensitivity", 6).coerceIn(1, 10)
+        tapThreshold = (4.0f - 0.3f * s).coerceAtLeast(1.0f)   // s=6 -> 2.2, s=10 -> 1.0
+    }
+
     override fun onCreate() {
         super.onCreate()
         prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
+        loadPrefs()
+        prefs.registerOnSharedPreferenceChangeListener(prefListener)
+
         cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
@@ -123,16 +155,21 @@ class GestureService : Service(), SensorEventListener {
 
     override fun onSensorChanged(event: SensorEvent) {
         val v = event.values
+        val ts = event.timestamp
+
         if (!gravityReady) {
             for (i in 0..2) gravity[i] = v[i]
-            lastTs = event.timestamp
+            lastTs = ts
             gravityReady = true
+            pushSample(ts, v)
             return
         }
 
+        val dt = (ts - lastTs) / 1e9f
+        if (dt <= 0f) return
+        lastTs = ts
+
         // High-pass filter: remove gravity, keep sudden movement
-        val dt = (event.timestamp - lastTs) / 1e9f
-        lastTs = event.timestamp
         val a = 0.5f / (0.5f + dt)
         for (i in 0..2) gravity[i] = a * gravity[i] + (1 - a) * v[i]
 
@@ -142,23 +179,71 @@ class GestureService : Service(), SensorEventListener {
         val mag = sqrt(lx * lx + ly * ly + lz * lz)
         val now = SystemClock.elapsedRealtime()
 
-        if (mag > TAP_MAX) lastStrongMotion = now
+        // Slow average of how much the phone is moving overall
+        val motionBefore = avgMotion
+        avgMotion += (mag - avgMotion) * (dt / (MOTION_TAU_S + dt))
 
-        if (mag > SHAKE_MIN) {
-            if (prefs.getBoolean("shake_light", true)) {
-                // signed value on the axis that moved the most
-                val dominant = when {
-                    abs(lx) >= abs(ly) && abs(lx) >= abs(lz) -> lx
-                    abs(ly) >= abs(lz) -> ly
-                    else -> lz
-                }
-                handleShake(now, if (dominant > 0) 1 else -1)
+        // ---- Shake -> flashlight (unchanged) ----
+        if (mag > SHAKE_MIN && shakeEnabled) {
+            val dominant = when {
+                abs(lx) >= abs(ly) && abs(lx) >= abs(lz) -> lx
+                abs(ly) >= abs(lz) -> ly
+                else -> lz
             }
-        } else if (mag <= TAP_MAX && prefs.getBoolean("tap_actions", true)) {
-            handleTap(now, mag, abs(lz))
+            handleShake(now, if (dominant > 0) 1 else -1)
         }
 
-        if (mag > QUIET_LIMIT) lastMotion = now
+        // ---- Back tap ----
+        if (tapEnabled) detectTap(ts, dt, v, now, motionBefore)
+
+        pushSample(ts, v)
+    }
+
+    private fun pushSample(ts: Long, v: FloatArray) {
+        bufT[head] = ts
+        bufV[head * 3] = v[0]
+        bufV[head * 3 + 1] = v[1]
+        bufV[head * 3 + 2] = v[2]
+        head = (head + 1) % BUF
+        if (count < BUF) count++
+    }
+
+    private fun detectTap(ts: Long, dt: Float, v: FloatArray, now: Long, motionBefore: Float) {
+        // Find the newest stored reading that is at least ~8 ms old
+        var ref = -1
+        var k = 1
+        while (k <= count) {
+            val idx = (head - k + BUF) % BUF
+            if (ts - bufT[idx] >= SNAP_BASE_NS) {
+                ref = idx
+                break
+            }
+            k++
+        }
+        if (ref < 0) return
+
+        // "Snap" = how much the reading jumped in ~8 ms. A tap is a very sharp jump,
+        // normal hand movement and walking are much slower.
+        val dx = v[0] - bufV[ref * 3]
+        val dy = v[1] - bufV[ref * 3 + 1]
+        val dz = v[2] - bufV[ref * 3 + 2]
+        val snap = sqrt(dx * dx + dy * dy + dz * dz)
+
+        // Learn how jittery the phone normally is right now
+        noiseFloor += (min(snap, NOISE_CAP) - noiseFloor) * (dt / (NOISE_TAU_S + dt))
+        val threshold = maxOf(tapThreshold, noiseFloor * NOISE_MULTIPLIER)
+
+        if (snap < threshold) return
+        if (abs(dz) < Z_DOMINANCE * snap) return                    // must hit the back/front
+        if (now - lastTapTime < TAP_REFRACTORY_MS) return           // same tap still ringing
+        if (motionBefore > MOTION_BLOCK) return                     // walking / moving a lot
+        if (now - lastToggle < AFTER_SHAKE_BLOCK_MS) return
+        if (shakeCount >= 2 && now - lastPeakTime < SHAKE_MAX_GAP_MS) return  // mid-shake
+
+        lastTapTime = now
+        tapCount++
+        handler.removeCallbacks(tapRunnable)
+        handler.postDelayed(tapRunnable, MULTI_TAP_WINDOW_MS)
     }
 
     private fun handleShake(now: Long, sign: Int) {
@@ -180,17 +265,6 @@ class GestureService : Service(), SensorEventListener {
             lastToggle = now
             toggleTorch()
         }
-    }
-
-    private fun handleTap(now: Long, mag: Float, absZ: Float) {
-        if (mag < TAP_MIN) return
-        if (absZ < 0.7f * mag) return                       // tap on the back = mostly Z axis
-        if (now - lastStrongMotion < AFTER_SHAKE_BLOCK_MS) return
-        if (now - lastMotion < QUIET_MS) return             // phone was moving, not a tap
-
-        tapCount++
-        handler.removeCallbacks(tapRunnable)
-        handler.postDelayed(tapRunnable, MULTI_TAP_WINDOW_MS)
     }
 
     private fun toggleTorch() {
@@ -226,6 +300,7 @@ class GestureService : Service(), SensorEventListener {
     override fun onDestroy() {
         sensorManager.unregisterListener(this)
         cameraManager.unregisterTorchCallback(torchCallback)
+        prefs.unregisterOnSharedPreferenceChangeListener(prefListener)
         handler.removeCallbacks(tapRunnable)
         super.onDestroy()
     }
