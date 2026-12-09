@@ -9,6 +9,7 @@ import android.provider.Settings
 import android.view.Gravity
 import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
@@ -25,8 +26,8 @@ class MainActivity : AppCompatActivity() {
 
         val info = TextView(this).apply {
             text = "Shake hard 3 times: flashlight\n" +
-    "Tap back once: screenshot\n" +
-    "Tap back twice: play / pause music"
+                "Tap back once: screenshot\n" +
+                "Tap back twice: play / pause music"
             textSize = 16f
             setPadding(0, 0, 0, pad(16))
         }
@@ -37,10 +38,32 @@ class MainActivity : AppCompatActivity() {
             setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("shake_light", on).apply() }
         }
         val tapSwitch = SwitchCompat(this).apply {
-            text = "Back tap (music + screenshot)"
+            text = "Back tap (screenshot + music)"
             isChecked = prefs.getBoolean("tap_actions", true)
             setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("tap_actions", on).apply() }
         }
+
+        // Tap sensitivity slider: 1 (hard taps only) to 10 (very sensitive)
+        val sensLabel = TextView(this).apply {
+            setPadding(0, pad(16), 0, 0)
+        }
+        val sensBar = SeekBar(this).apply {
+            max = 9
+            progress = prefs.getInt("tap_sensitivity", 6).coerceIn(1, 10) - 1
+        }
+        fun updateLabel(value: Int) {
+            sensLabel.text = "Tap sensitivity: $value / 10  (higher = easier to trigger)"
+        }
+        updateLabel(sensBar.progress + 1)
+        sensBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
+                val value = progress + 1
+                updateLabel(value)
+                prefs.edit().putInt("tap_sensitivity", value).apply()
+            }
+            override fun onStartTrackingTouch(bar: SeekBar?) {}
+            override fun onStopTrackingTouch(bar: SeekBar?) {}
+        })
 
         val start = Button(this).apply { text = "Start" }
         val stop = Button(this).apply { text = "Stop" }
@@ -53,6 +76,8 @@ class MainActivity : AppCompatActivity() {
             addView(info)
             addView(shakeSwitch)
             addView(tapSwitch)
+            addView(sensLabel)
+            addView(sensBar)
             addView(start)
             addView(stop)
             addView(access)
